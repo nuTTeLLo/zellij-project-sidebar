@@ -1,7 +1,7 @@
-use zellij_tile::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
+use zellij_tile::prelude::*;
 
 // --- Zellij Emphasis Colors ---
 // color_range only supports indices 0-3 (four emphasis levels)
@@ -103,7 +103,10 @@ impl RenderLine {
     fn project_index(&self) -> Option<usize> {
         match self {
             RenderLine::ProjectRow(idx) | RenderLine::ProjectDetail(idx) => Some(*idx),
-            RenderLine::Header(_) | RenderLine::CardTop | RenderLine::CardBottom | RenderLine::CardDivider => None,
+            RenderLine::Header(_)
+            | RenderLine::CardTop
+            | RenderLine::CardBottom
+            | RenderLine::CardDivider => None,
         }
     }
 }
@@ -116,6 +119,8 @@ struct State {
     initial_load_complete: bool,
     is_focused: bool,
     is_hidden: bool,
+    is_expanding: bool,   // true while animating back to full width
+    sidebar_width: usize, // last known full width, used to know when expansion is done
     verbosity: Verbosity,
 
     // Search + Browse mode
@@ -126,7 +131,7 @@ struct State {
     scan_dirs: Vec<String>,
     pending_scans: usize,
     use_discovery: bool,
-    discovered_dirs: Vec<(String, String, String)>,  // (name, path, scan_dir_label)
+    discovered_dirs: Vec<(String, String, String)>, // (name, path, scan_dir_label)
     scan_complete: bool,
     has_session_data: bool,
 
@@ -151,7 +156,7 @@ struct State {
     ai_states: BTreeMap<String, AgentState>,
     ai_state_since: BTreeMap<String, u64>, // unix timestamp when state started
     ai_last_duration: BTreeMap<String, u64>, // seconds the last active turn lasted
-    ai_pane_count: BTreeMap<String, usize>,  // number of active AI panes per session
+    ai_pane_count: BTreeMap<String, usize>, // number of active AI panes per session
     ai_agent_name: BTreeMap<String, String>, // agent name per session (e.g. "claude", "opencode")
 }
 
@@ -165,6 +170,8 @@ impl Default for State {
             initial_load_complete: false,
             is_focused: false,
             is_hidden: false,
+            is_expanding: false,
+            sidebar_width: 0,
             verbosity: Verbosity::default(),
             search_query: String::new(),
             browse_mode: false,
@@ -198,7 +205,10 @@ register_plugin!(State);
 fn parse_session_agent(rest: &str) -> (&str, Option<&str>) {
     if let Some(idx) = rest.find("::") {
         let agent = &rest[idx + 2..];
-        (&rest[..idx], if agent.is_empty() { None } else { Some(agent) })
+        (
+            &rest[..idx],
+            if agent.is_empty() { None } else { Some(agent) },
+        )
     } else {
         (rest, None)
     }
@@ -225,22 +235,27 @@ fn expand_tilde(path: &str) -> String {
 }
 
 fn extract_active_command(session: &SessionInfo) -> Option<String> {
-    session.tabs.iter()
+    session
+        .tabs
+        .iter()
         .find(|t| t.active)
         .and_then(|active_tab| {
-            session.panes.panes.get(&active_tab.position)
+            session
+                .panes
+                .panes
+                .get(&active_tab.position)
                 .and_then(|panes| {
-                    panes.iter()
+                    panes
+                        .iter()
                         .find(|p| p.is_focused && !p.is_plugin && !p.is_suppressed)
                         .and_then(|pane| {
-                            pane.terminal_command.as_ref()
-                                .map(|cmd| {
-                                    PathBuf::from(cmd)
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(cmd)
-                                        .to_string()
-                                })
+                            pane.terminal_command.as_ref().map(|cmd| {
+                                PathBuf::from(cmd)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(cmd)
+                                    .to_string()
+                            })
                         })
                 })
         })
@@ -279,27 +294,35 @@ impl State {
         if self.use_discovery {
             if self.browse_mode {
                 // Browse mode: all projects filtered by search, sorted by (scan_dir_label, name)
-                let mut indices: Vec<usize> = self.projects.iter().enumerate()
+                let mut indices: Vec<usize> = self
+                    .projects
+                    .iter()
+                    .enumerate()
                     .filter(|(_, p)| fuzzy_matches(&p.name, &self.search_query))
                     .map(|(i, _)| i)
                     .collect();
                 indices.sort_by(|&a, &b| {
                     let pa = &self.projects[a];
                     let pb = &self.projects[b];
-                    pa.scan_dir_label.cmp(&pb.scan_dir_label)
+                    pa.scan_dir_label
+                        .cmp(&pb.scan_dir_label)
                         .then(pa.name.to_lowercase().cmp(&pb.name.to_lowercase()))
                 });
                 indices
             } else {
                 // Normal mode: only projects with active sessions, sorted by (scan_dir_label, name)
-                let mut indices: Vec<usize> = self.projects.iter().enumerate()
+                let mut indices: Vec<usize> = self
+                    .projects
+                    .iter()
+                    .enumerate()
                     .filter(|(_, p)| !matches!(p.status, SessionStatus::NotStarted))
                     .map(|(i, _)| i)
                     .collect();
                 indices.sort_by(|&a, &b| {
                     let pa = &self.projects[a];
                     let pb = &self.projects[b];
-                    pa.scan_dir_label.cmp(&pb.scan_dir_label)
+                    pa.scan_dir_label
+                        .cmp(&pb.scan_dir_label)
                         .then(pa.name.to_lowercase().cmp(&pb.name.to_lowercase()))
                 });
                 indices
@@ -353,10 +376,14 @@ impl State {
         if let Some(idx) = self.selected_project_index() {
             let project = &self.projects[idx];
             match &project.status {
-                SessionStatus::Running { is_current: true, .. } => {
+                SessionStatus::Running {
+                    is_current: true, ..
+                } => {
                     eprintln!("Cannot kill current session '{}'", project.name);
                 }
-                SessionStatus::Running { is_current: false, .. } => {
+                SessionStatus::Running {
+                    is_current: false, ..
+                } => {
                     kill_sessions(&[project.name.clone()]);
                 }
                 _ => {}
@@ -375,6 +402,11 @@ keybinds {{
                 name "toggle_sidebar"
             }}
         }}
+        bind "Super i" {{
+            MessagePluginId {plugin_id} {{
+                name "toggle_sidebar_visibility"
+            }}
+        }}
         bind "Super t" {{
             MessagePluginId {plugin_id} {{
                 name "new_tab_with_sidebar"
@@ -385,7 +417,10 @@ keybinds {{
 "#,
         );
         reconfigure(config, false);
-        eprintln!("Keybinds registered for plugin {}: Super+o (toggle), Super+t (new tab)", plugin_id);
+        eprintln!(
+            "Keybinds registered for plugin {}: Super+o (focus), Super+i (hide/show), Super+t (new tab)",
+            plugin_id
+        );
     }
 
     fn create_tab_with_sidebar(&self) {
@@ -402,16 +437,40 @@ keybinds {{
 
     fn toggle_visibility(&mut self) {
         if self.is_focused {
+            // Currently focused → defocus (switch to terminal)
             self.search_query.clear();
             self.browse_mode = false;
             set_selectable(false);
             self.is_focused = false;
-            eprintln!("Sidebar deactivated");
+            eprintln!("Sidebar defocused");
         } else {
+            // Not focused → focus the sidebar
             set_selectable(true);
             focus_plugin_pane(get_plugin_ids().plugin_id, false, false);
             self.is_focused = true;
-            eprintln!("Sidebar activated");
+            eprintln!("Sidebar focused");
+        }
+    }
+
+    fn toggle_sidebar_visibility(&mut self) {
+        if self.is_hidden {
+            // Currently hidden → show (false = don't float, restore tiled position)
+            show_self(false);
+            set_selectable(true);
+            self.is_hidden = false;
+            self.is_focused = true;
+            eprintln!("Sidebar shown");
+        } else {
+            // Currently visible → hide
+            self.search_query.clear();
+            self.browse_mode = false;
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+            hide_self();
+            set_selectable(false);
+            self.is_hidden = true;
+            self.is_focused = false;
+            eprintln!("Sidebar hidden");
         }
     }
 
@@ -430,7 +489,19 @@ keybinds {{
             ctx.insert(CMD_KEY.to_string(), CMD_SCAN_DIR.to_string());
             ctx.insert(CMD_SCAN_DIR_LABEL.to_string(), path_to_label(dir));
             run_command(
-                &["find", dir, "-maxdepth", "1", "-mindepth", "1", "-type", "d", "-not", "-name", ".*"],
+                &[
+                    "find",
+                    dir,
+                    "-maxdepth",
+                    "1",
+                    "-mindepth",
+                    "1",
+                    "-type",
+                    "d",
+                    "-not",
+                    "-name",
+                    ".*",
+                ],
                 ctx,
             );
             eprintln!("Scanning directory: {}", dir);
@@ -442,17 +513,20 @@ keybinds {{
             return;
         }
 
-        let selected_name = self.selected_project_index()
+        let selected_name = self
+            .selected_project_index()
             .map(|idx| self.projects[idx].name.clone());
 
-        self.projects = self.discovered_dirs.iter()
+        self.projects = self
+            .discovered_dirs
+            .iter()
             .map(|(name, path, label)| {
-                let status = self.cached_statuses
+                let status = self
+                    .cached_statuses
                     .get(name)
                     .cloned()
                     .unwrap_or(SessionStatus::NotStarted);
-                let metadata = self.cached_metadata.get(name).cloned()
-                    .unwrap_or_default();
+                let metadata = self.cached_metadata.get(name).cloned().unwrap_or_default();
                 Project {
                     name: name.clone(),
                     path: path.clone(),
@@ -463,7 +537,8 @@ keybinds {{
             })
             .collect();
 
-        self.projects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.projects
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
         // Restore selection to same project name within filtered view
         if let Some(name) = selected_name {
@@ -499,14 +574,16 @@ keybinds {{
         }
         for (name, _) in resurrectable {
             if !self.cached_statuses.contains_key(name) {
-                self.cached_statuses.insert(name.clone(), SessionStatus::Exited);
+                self.cached_statuses
+                    .insert(name.clone(), SessionStatus::Exited);
             }
         }
     }
 
     fn apply_cached_statuses(&mut self) {
         for project in &mut self.projects {
-            project.status = self.cached_statuses
+            project.status = self
+                .cached_statuses
                 .get(&project.name)
                 .cloned()
                 .unwrap_or(SessionStatus::NotStarted);
@@ -543,12 +620,17 @@ keybinds {{
     }
 
     fn apply_cached_metadata(&mut self) {
-        let keys_with_agent: Vec<_> = self.cached_metadata.iter()
+        let keys_with_agent: Vec<_> = self
+            .cached_metadata
+            .iter()
             .filter(|(_, m)| !matches!(m.agent.state, AgentState::Unknown))
             .map(|(k, m)| format!("{}={:?}", k, m.agent.state))
             .collect();
         if !keys_with_agent.is_empty() {
-            eprintln!("apply_cached_metadata: AI states in cache: {:?}", keys_with_agent);
+            eprintln!(
+                "apply_cached_metadata: AI states in cache: {:?}",
+                keys_with_agent
+            );
             let project_names: Vec<_> = self.projects.iter().map(|p| p.name.clone()).collect();
             eprintln!("apply_cached_metadata: project names: {:?}", project_names);
         }
@@ -566,7 +648,10 @@ keybinds {{
         context: &BTreeMap<String, String>,
     ) -> bool {
         if let Some(project_name) = context.get(PROJECT_KEY) {
-            let meta = self.cached_metadata.entry(project_name.clone()).or_default();
+            let meta = self
+                .cached_metadata
+                .entry(project_name.clone())
+                .or_default();
             if exit_code == Some(0) {
                 let branch = String::from_utf8_lossy(stdout).trim().to_string();
                 meta.is_git_repo = Some(true);
@@ -603,7 +688,8 @@ keybinds {{
         // filtered is already sorted by (scan_dir_label, name) from filtered_indices()
         if !filtered.is_empty() {
             let has_multiple_groups = {
-                let mut labels: Vec<&str> = filtered.iter()
+                let mut labels: Vec<&str> = filtered
+                    .iter()
                     .map(|&i| self.projects[i].scan_dir_label.as_str())
                     .collect();
                 labels.dedup();
@@ -642,9 +728,16 @@ keybinds {{
                 lines.push(RenderLine::ProjectRow(i));
 
                 let multi_tab = matches!(project.status, SessionStatus::Running { tab_count, .. } if tab_count > 1);
-                let has_command = matches!(project.status, SessionStatus::Running { active_command: Some(_), .. });
+                let has_command = matches!(
+                    project.status,
+                    SessionStatus::Running {
+                        active_command: Some(_),
+                        ..
+                    }
+                );
                 let ai_state = self.ai_states.get(&project.name);
-                let has_claude = ai_state.is_some() && !matches!(ai_state, Some(AgentState::Unknown));
+                let has_claude =
+                    ai_state.is_some() && !matches!(ai_state, Some(AgentState::Unknown));
                 let has_pills = !project.metadata.pills.is_empty();
                 let has_progress = project.metadata.progress_pct.is_some();
                 if multi_tab || has_command || has_claude || has_pills || has_progress {
@@ -652,9 +745,11 @@ keybinds {{
                 }
 
                 let is_last = fi == total - 1;
-                let next_is_new_group = has_multiple_groups && filtered.get(fi + 1)
-                    .map(|&next_i| self.projects[next_i].scan_dir_label.as_str() != label)
-                    .unwrap_or(false);
+                let next_is_new_group = has_multiple_groups
+                    && filtered
+                        .get(fi + 1)
+                        .map(|&next_i| self.projects[next_i].scan_dir_label.as_str() != label)
+                        .unwrap_or(false);
                 if is_last || next_is_new_group {
                     lines.push(RenderLine::CardBottom);
                     group_open = false;
@@ -696,7 +791,13 @@ keybinds {{
     }
 
     fn render_project_name_line(&self, project: &Project, is_selected: bool, cols: usize) -> Text {
-        let is_current_session = matches!(&project.status, SessionStatus::Running { is_current: true, .. });
+        let is_current_session = matches!(
+            &project.status,
+            SessionStatus::Running {
+                is_current: true,
+                ..
+            }
+        );
 
         // Determine icon + color based on state priority
         // needs_attention: pipe-based (same session) OR state-file-based "waiting" (cross-session)
@@ -704,12 +805,12 @@ keybinds {{
         let needs_attention = self.attention_sessions.contains(&project.name)
             || matches!(ai_state, Some(AgentState::Waiting));
         let (status_icon, dot_color) = if needs_attention {
-            ("!", COLOR_MAGENTA)      // ! = needs attention (magenta)
+            ("!", COLOR_MAGENTA) // ! = needs attention (magenta)
         } else {
             match ai_state {
-                Some(AgentState::Active) => ("▶", COLOR_GREEN),    // ▶ = Claude working (green)
-                Some(AgentState::Idle) => ("■", COLOR_CYAN),       // ■ = Claude stopped (cyan)
-                _ => ("·", COLOR_ORANGE),                          // · = no AI state
+                Some(AgentState::Active) => ("▶", COLOR_GREEN), // ▶ = Claude working (green)
+                Some(AgentState::Idle) => ("■", COLOR_CYAN),    // ■ = Claude stopped (cyan)
+                _ => ("·", COLOR_ORANGE),                       // · = no AI state
             }
         };
 
@@ -717,7 +818,11 @@ keybinds {{
         let content = format!(" {} {}", status_icon, project.name);
         let inner_width = cols.saturating_sub(2);
         let padded: String = if content.chars().count() > inner_width {
-            content.chars().take(inner_width.saturating_sub(1)).collect::<String>() + "…"
+            content
+                .chars()
+                .take(inner_width.saturating_sub(1))
+                .collect::<String>()
+                + "…"
         } else {
             format!("{:<width$}", content, width = inner_width)
         };
@@ -742,7 +847,10 @@ keybinds {{
         if is_current_session {
             // Green the name text (after icon, before right border)
             text = text.color_range(COLOR_GREEN, 4..line_len.saturating_sub(1));
-        } else if matches!(project.status, SessionStatus::NotStarted | SessionStatus::Exited) {
+        } else if matches!(
+            project.status,
+            SessionStatus::NotStarted | SessionStatus::Exited
+        ) {
             // Dim inactive projects — they're background context
             text = text.color_range(COLOR_CYAN, 4..line_len.saturating_sub(1));
         }
@@ -762,15 +870,37 @@ keybinds {{
         let ai_state = self.ai_states.get(&project.name);
         if ai_state.is_some() && !matches!(ai_state, Some(AgentState::Unknown)) {
             let count = self.ai_pane_count.get(&project.name).copied().unwrap_or(0);
-            let agent_name = self.ai_agent_name.get(&project.name).map(|s| s.as_str()).unwrap_or("agent");
-            eprintln!("render_detail[{}]: ai_state={:?} agent_name={:?} ai_agent_name_map_size={}", &project.name, ai_state, agent_name, self.ai_agent_name.len());
-            let prefix = if count > 1 { format!("{} x{}", agent_name, count) } else { agent_name.to_string() };
+            let agent_name = self
+                .ai_agent_name
+                .get(&project.name)
+                .map(|s| s.as_str())
+                .unwrap_or("agent");
+            eprintln!(
+                "render_detail[{}]: ai_state={:?} agent_name={:?} ai_agent_name_map_size={}",
+                &project.name,
+                ai_state,
+                agent_name,
+                self.ai_agent_name.len()
+            );
+            let prefix = if count > 1 {
+                format!("{} x{}", agent_name, count)
+            } else {
+                agent_name.to_string()
+            };
             let label = if matches!(ai_state, Some(AgentState::Active)) {
                 let elapsed = self.format_elapsed(&project.name);
-                if elapsed.is_empty() { prefix } else { format!("{} · {}", prefix, elapsed) }
+                if elapsed.is_empty() {
+                    prefix
+                } else {
+                    format!("{} · {}", prefix, elapsed)
+                }
             } else {
                 let dur = self.format_last_duration(&project.name);
-                if dur.is_empty() { prefix } else { format!("{} · took {}", prefix, dur) }
+                if dur.is_empty() {
+                    prefix
+                } else {
+                    format!("{} · took {}", prefix, dur)
+                }
             };
             let detail_color = match ai_state.unwrap() {
                 AgentState::Active => COLOR_GREEN,
@@ -781,9 +911,15 @@ keybinds {{
             let end = content.chars().count() + 1;
             segments.push((start, end, detail_color));
             has_content = true;
-        } else if let SessionStatus::Running { active_command: Some(cmd), .. } = &project.status {
+        } else if let SessionStatus::Running {
+            active_command: Some(cmd),
+            ..
+        } = &project.status
+        {
             // Fallback: show active_command from Zellij API (any session)
-            if has_content { content.push_str(" · "); }
+            if has_content {
+                content.push_str(" · ");
+            }
             let start = content.chars().count() + 1;
             content.push_str(cmd);
             let end = content.chars().count() + 1;
@@ -794,7 +930,9 @@ keybinds {{
         // Tab count — only show when >1
         if let SessionStatus::Running { tab_count, .. } = &project.status {
             if *tab_count > 1 {
-                if has_content { content.push_str(" · "); }
+                if has_content {
+                    content.push_str(" · ");
+                }
                 content.push_str(&format!("{} tabs", tab_count));
                 has_content = true;
             }
@@ -804,7 +942,9 @@ keybinds {{
 
         // Pills: render as key:value pairs (limit to first 3)
         for (key, value) in project.metadata.pills.iter().take(3) {
-            if has_content { content.push_str(" · "); }
+            if has_content {
+                content.push_str(" · ");
+            }
             content.push_str(&format!("{}:{}", key, value));
             has_content = true;
         }
@@ -814,7 +954,9 @@ keybinds {{
             let bar = render_progress_bar(pct, 7);
             let progress_str = format!(" {} {}%", bar, pct);
             if content.chars().count() + progress_str.chars().count() + 2 < cols {
-                if has_content { content.push_str("  "); }
+                if has_content {
+                    content.push_str("  ");
+                }
                 content.push_str(&progress_str);
             }
         }
@@ -822,7 +964,11 @@ keybinds {{
         // Pad and wrap with borders: "│content          │"
         let inner_width = cols.saturating_sub(2);
         let padded: String = if content.chars().count() > inner_width {
-            content.chars().take(inner_width.saturating_sub(1)).collect::<String>() + "…"
+            content
+                .chars()
+                .take(inner_width.saturating_sub(1))
+                .collect::<String>()
+                + "…"
         } else {
             format!("{:<width$}", content, width = inner_width)
         };
@@ -834,7 +980,13 @@ keybinds {{
             text = text.selected();
         }
 
-        let is_current_session = matches!(&project.status, SessionStatus::Running { is_current: true, .. });
+        let is_current_session = matches!(
+            &project.status,
+            SessionStatus::Running {
+                is_current: true,
+                ..
+            }
+        );
         let line_len = display_line.chars().count();
 
         // First color wins — apply specific segments first, then borders
@@ -916,7 +1068,9 @@ done
         let output = String::from_utf8_lossy(stdout);
         for line in output.lines() {
             let parts: Vec<&str> = line.trim().split(' ').collect();
-            if parts.len() < 2 { continue; }
+            if parts.len() < 2 {
+                continue;
+            }
             let session = parts[0];
             let state = match parts.get(1).copied() {
                 Some("active") => AgentState::Active,
@@ -924,14 +1078,27 @@ done
                 Some("waiting") => AgentState::Waiting,
                 _ => continue,
             };
-            let ts = parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let dur = parts.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let ts = parts
+                .get(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let dur = parts
+                .get(3)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             let agent = parts.get(4).copied().unwrap_or("").trim();
 
             self.ai_states.insert(session.to_string(), state);
-            if ts > 0 { self.ai_state_since.insert(session.to_string(), ts); }
-            if dur > 0 { self.ai_last_duration.insert(session.to_string(), dur); }
-            if !agent.is_empty() { self.ai_agent_name.insert(session.to_string(), agent.to_string()); }
+            if ts > 0 {
+                self.ai_state_since.insert(session.to_string(), ts);
+            }
+            if dur > 0 {
+                self.ai_last_duration.insert(session.to_string(), dur);
+            }
+            if !agent.is_empty() {
+                self.ai_agent_name
+                    .insert(session.to_string(), agent.to_string());
+            }
         }
     }
 
@@ -976,7 +1143,11 @@ done
             // Only snapshot running/exited — NotStarted are filtered out in default view
             let status_tag = match &p.status {
                 SessionStatus::Running { is_current, .. } => {
-                    if *is_current { "current" } else { "running" }
+                    if *is_current {
+                        "current"
+                    } else {
+                        "running"
+                    }
                 }
                 SessionStatus::Exited => "exited",
                 SessionStatus::NotStarted => continue,
@@ -992,7 +1163,9 @@ done
             let mut projects = Vec::new();
             for line in data.lines() {
                 let parts: Vec<&str> = line.splitn(3, '|').collect();
-                if parts.len() < 3 { continue; }
+                if parts.len() < 3 {
+                    continue;
+                }
                 let status = match parts[2] {
                     "current" | "running" => SessionStatus::Running {
                         is_current: false, // will be corrected by next SessionUpdate
@@ -1027,7 +1200,10 @@ impl ZellijPlugin for State {
                 "minimal" => Verbosity::Minimal,
                 "full" => Verbosity::Full,
                 other => {
-                    eprintln!("WARNING: Unknown verbosity '{}', defaulting to 'full'", other);
+                    eprintln!(
+                        "WARNING: Unknown verbosity '{}', defaulting to 'full'",
+                        other
+                    );
                     Verbosity::Full
                 }
             };
@@ -1042,8 +1218,13 @@ impl ZellijPlugin for State {
             scan_idx += 1;
         }
         self.session_layout = configuration.get("session_layout").map(|p| expand_tilde(p));
-        self.is_primary = configuration.get("is_primary").map(|v| v != "false").unwrap_or(true);
+        self.is_primary = configuration
+            .get("is_primary")
+            .map(|v| v != "false")
+            .unwrap_or(true);
         self.use_discovery = !self.scan_dirs.is_empty();
+        // Always start visible — hide_self() state is not preserved across Zellij restarts
+        self.is_hidden = false;
 
         if self.use_discovery {
             eprintln!("Discovery mode: scan_dirs={:?}", self.scan_dirs);
@@ -1128,7 +1309,9 @@ impl ZellijPlugin for State {
                 }
                 // Start polling timer (first poll after 2 seconds)
                 set_timeout(2.0);
-                eprintln!("Permissions granted, sidebar set to unselectable, polling timer started");
+                eprintln!(
+                    "Permissions granted, sidebar set to unselectable, polling timer started"
+                );
                 true
             }
             Event::PermissionRequestResult(PermissionStatus::Denied) => {
@@ -1140,7 +1323,8 @@ impl ZellijPlugin for State {
                     Some(CMD_SCAN_DIR) => {
                         if exit_code == Some(0) {
                             let output = String::from_utf8_lossy(&stdout);
-                            let label = context.get(CMD_SCAN_DIR_LABEL).cloned().unwrap_or_default();
+                            let label =
+                                context.get(CMD_SCAN_DIR_LABEL).cloned().unwrap_or_default();
                             self.discovered_dirs.extend(
                                 output
                                     .lines()
@@ -1152,9 +1336,12 @@ impl ZellijPlugin for State {
                                             .unwrap_or("unknown")
                                             .to_string();
                                         (name, full_path.to_string(), label.clone())
-                                    })
+                                    }),
                             );
-                            eprintln!("Discovered {} directories so far", self.discovered_dirs.len());
+                            eprintln!(
+                                "Discovered {} directories so far",
+                                self.discovered_dirs.len()
+                            );
                         } else {
                             eprintln!(
                                 "scan_dir failed (exit {:?}): {}",
@@ -1197,8 +1384,10 @@ impl ZellijPlugin for State {
 
                     // Keep metadata for all known sessions (not just running)
                     // AI state from pipe messages must survive SessionUpdate cycles
-                    let known_names: BTreeSet<String> = self.cached_statuses.keys().cloned().collect();
-                    self.cached_metadata.retain(|name, _| known_names.contains(name));
+                    let known_names: BTreeSet<String> =
+                        self.cached_statuses.keys().cloned().collect();
+                    self.cached_metadata
+                        .retain(|name, _| known_names.contains(name));
                     // Do NOT retain ai_states/ai_agent_name here — SessionUpdate fires on every
                     // session switch and can wipe pipe-delivered state before it re-arrives.
                     // Stale entries for truly deleted sessions are harmless (they won't be in
@@ -1212,7 +1401,9 @@ impl ZellijPlugin for State {
                     } else {
                         // Show live sessions immediately while scan runs in background.
                         // Default view only shows Running/Exited, which we have from SessionUpdate.
-                        self.projects = self.cached_statuses.iter()
+                        self.projects = self
+                            .cached_statuses
+                            .iter()
                             .filter(|(_, status)| !matches!(status, SessionStatus::NotStarted))
                             .map(|(name, status)| Project {
                                 name: name.clone(),
@@ -1222,7 +1413,8 @@ impl ZellijPlugin for State {
                                 metadata: ProjectMetadata::default(),
                             })
                             .collect();
-                        self.projects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                        self.projects
+                            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                         self.apply_cached_metadata(); // Preserve AI state from pipe messages
                         self.clamp_selection();
                         self.initial_load_complete = true;
@@ -1244,16 +1436,26 @@ impl ZellijPlugin for State {
                         }
                     }
                     // Prune stale AI states for sessions that no longer exist
-                    let active_session_names: BTreeSet<String> = sessions.iter().map(|s| s.name.clone()).collect();
-                    let resurrectable_names: BTreeSet<String> = resurrectable.iter().map(|(n, _)| n.clone()).collect();
-                    self.ai_states.retain(|name, _| active_session_names.contains(name) || resurrectable_names.contains(name));
+                    let active_session_names: BTreeSet<String> =
+                        sessions.iter().map(|s| s.name.clone()).collect();
+                    let resurrectable_names: BTreeSet<String> =
+                        resurrectable.iter().map(|(n, _)| n.clone()).collect();
+                    self.ai_states.retain(|name, _| {
+                        active_session_names.contains(name) || resurrectable_names.contains(name)
+                    });
                     self.initial_load_complete = true;
                 }
                 // Auto-track current session when sidebar is not actively navigated
                 if !self.is_focused {
                     let filtered = self.filtered_indices();
                     if let Some(fi) = filtered.iter().position(|&i| {
-                        matches!(self.projects[i].status, SessionStatus::Running { is_current: true, .. })
+                        matches!(
+                            self.projects[i].status,
+                            SessionStatus::Running {
+                                is_current: true,
+                                ..
+                            }
+                        )
                     }) {
                         self.selected_index = fi;
                     }
@@ -1294,8 +1496,8 @@ impl ZellijPlugin for State {
                     Mouse::ScrollDown(_) => {
                         let filtered_len = self.filtered_indices().len();
                         if filtered_len > 0 {
-                            self.selected_index = (self.selected_index + 1)
-                                .min(filtered_len.saturating_sub(1));
+                            self.selected_index =
+                                (self.selected_index + 1).min(filtered_len.saturating_sub(1));
                         }
                         true
                     }
@@ -1307,8 +1509,8 @@ impl ZellijPlugin for State {
                 BareKey::Down if key.has_no_modifiers() => {
                     let filtered_len = self.filtered_indices().len();
                     if filtered_len > 0 {
-                        self.selected_index = (self.selected_index + 1)
-                            .min(filtered_len.saturating_sub(1));
+                        self.selected_index =
+                            (self.selected_index + 1).min(filtered_len.saturating_sub(1));
                     }
                     true
                 }
@@ -1387,10 +1589,16 @@ impl ZellijPlugin for State {
                 if self.pending_commands == 0 {
                     self.poll_tick += 1;
                     self.poll_git_branches();
-                    eprintln!("Poll tick {} -- dispatched git commands (pending: {})", self.poll_tick, self.pending_commands);
+                    eprintln!(
+                        "Poll tick {} -- dispatched git commands (pending: {})",
+                        self.poll_tick, self.pending_commands
+                    );
                 } else {
                     // Commands still pending from last cycle, skip this tick
-                    eprintln!("Poll tick skipped -- {} commands still pending", self.pending_commands);
+                    eprintln!(
+                        "Poll tick skipped -- {} commands still pending",
+                        self.pending_commands
+                    );
                 }
                 true // re-render to show updated cross-session AI state
             }
@@ -1399,6 +1607,10 @@ impl ZellijPlugin for State {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
+        if self.is_hidden {
+            return; // Skip rendering when hidden
+        }
+
         if !self.permissions_granted && !self.initial_load_complete {
             return; // No permissions yet AND no snapshot — render nothing
         }
@@ -1537,12 +1749,19 @@ impl ZellijPlugin for State {
                 self.toggle_visibility();
                 true
             }
+            "toggle_sidebar_visibility" => {
+                self.toggle_sidebar_visibility();
+                true
+            }
             "new_tab_with_sidebar" => {
                 self.create_tab_with_sidebar();
                 true
             }
             name if name.starts_with("sidebar::attention::") => {
-                let session_name = name.strip_prefix("sidebar::attention::").unwrap_or("").to_string();
+                let session_name = name
+                    .strip_prefix("sidebar::attention::")
+                    .unwrap_or("")
+                    .to_string();
                 if !session_name.is_empty() {
                     eprintln!("Attention flagged: {}", session_name);
                     self.attention_sessions.insert(session_name);
@@ -1556,10 +1775,14 @@ impl ZellijPlugin for State {
                 true
             }
             "focus_sidebar" => {
-                set_selectable(true);
-                show_self(false);
+                if self.is_hidden {
+                    show_self(false);
+                    set_selectable(true);
+                    self.is_hidden = false;
+                    self.search_query.clear();
+                    self.browse_mode = false;
+                }
                 self.is_focused = true;
-                self.is_hidden = false;
                 eprintln!("Sidebar activated via pipe (legacy focus_sidebar)");
                 true
             }
@@ -1569,10 +1792,15 @@ impl ZellijPlugin for State {
                 let (session, agent) = parse_session_agent(rest);
                 if !session.is_empty() {
                     if !matches!(self.ai_states.get(session), Some(AgentState::Active)) {
-                        self.ai_state_since.insert(session.to_string(), self.now_secs());
+                        self.ai_state_since
+                            .insert(session.to_string(), self.now_secs());
                     }
-                    self.ai_states.insert(session.to_string(), AgentState::Active);
-                    if let Some(a) = agent { self.ai_agent_name.insert(session.to_string(), a.to_string()); }
+                    self.ai_states
+                        .insert(session.to_string(), AgentState::Active);
+                    if let Some(a) = agent {
+                        self.ai_agent_name
+                            .insert(session.to_string(), a.to_string());
+                    }
                     self.save_ai_states();
                 }
                 true
@@ -1581,9 +1809,13 @@ impl ZellijPlugin for State {
                 let rest = name.strip_prefix("sidebar::ai-idle::").unwrap_or("");
                 let (session, agent) = parse_session_agent(rest);
                 if !session.is_empty() {
-                    self.ai_state_since.insert(session.to_string(), self.now_secs());
+                    self.ai_state_since
+                        .insert(session.to_string(), self.now_secs());
                     self.ai_states.insert(session.to_string(), AgentState::Idle);
-                    if let Some(a) = agent { self.ai_agent_name.insert(session.to_string(), a.to_string()); }
+                    if let Some(a) = agent {
+                        self.ai_agent_name
+                            .insert(session.to_string(), a.to_string());
+                    }
                     self.save_ai_states();
                 }
                 true
@@ -1592,9 +1824,14 @@ impl ZellijPlugin for State {
                 let rest = name.strip_prefix("sidebar::ai-waiting::").unwrap_or("");
                 let (session, agent) = parse_session_agent(rest);
                 if !session.is_empty() {
-                    self.ai_state_since.insert(session.to_string(), self.now_secs());
-                    self.ai_states.insert(session.to_string(), AgentState::Waiting);
-                    if let Some(a) = agent { self.ai_agent_name.insert(session.to_string(), a.to_string()); }
+                    self.ai_state_since
+                        .insert(session.to_string(), self.now_secs());
+                    self.ai_states
+                        .insert(session.to_string(), AgentState::Waiting);
+                    if let Some(a) = agent {
+                        self.ai_agent_name
+                            .insert(session.to_string(), a.to_string());
+                    }
                     self.save_ai_states();
                 }
                 true
